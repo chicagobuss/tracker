@@ -1471,6 +1471,9 @@ func eventCursor(e Event, kinds []string) string {
 	return fmt.Sprintf("%s:%s:%s:%d", ws, kindsHash(normalizeKinds(kinds)), e.XactID, e.ID)
 }
 
+// filteredEventsWindow bounds how many rows one kind-filtered read examines.
+const filteredEventsWindow = 1000
+
 // ListEvents retrieves change events starting after the cursor `since`.
 func (s *Store) ListEvents(ctx context.Context, since string, kinds []string, limit int) ([]Event, string, error) {
 	if limit <= 0 {
@@ -1502,21 +1505,29 @@ func (s *Store) ListEvents(ctx context.Context, since string, kinds []string, li
 		}
 	}
 
+	// The RLS policy's `or app.workspace = '*'` arm keeps the planner from
+	// using events_ws_xact_id_idx on its own, so every poll became a scan of
+	// the whole table. Naming the workspace turns it into an index range scan.
+	//
+	// A kind filter is applied here rather than in SQL, over a bounded window,
+	// so the cursor can move past rows that didn't match. Filtering in SQL left
+	// the cursor on the last match, and every poll rescanned everything after it.
+	window := limit
+	if len(normKinds) > 0 {
+		window = filteredEventsWindow
+	}
 	query := `select id, ts, workspace, kind, doc_id::text, slug, actor, version, task_id, xact_id::text
 		from events
 		where (xact_id, id) > ($1::xid8, $2)
 		  and xact_id < pg_snapshot_xmin(pg_current_snapshot())`
 	args := []any{parsed.XactID, parsed.ID}
-
-	if len(normKinds) > 0 {
-		query += ` and kind = any($3)`
-		args = append(args, normKinds)
-		query += ` order by xact_id asc, id asc limit $4`
-		args = append(args, limit)
+	if reqWS != "*" {
+		query += ` and workspace = $4`
+		args = append(args, window, reqWS)
 	} else {
-		query += ` order by xact_id asc, id asc limit $3`
-		args = append(args, limit)
+		args = append(args, window)
 	}
+	query += ` order by xact_id asc, id asc limit $3`
 
 	rows, err := s.q(ctx).Query(ctx, query, args...)
 	if err != nil {
@@ -1524,6 +1535,10 @@ func (s *Store) ListEvents(ctx context.Context, since string, kinds []string, li
 	}
 	defer rows.Close()
 
+	wanted := make(map[string]bool, len(normKinds))
+	for _, k := range normKinds {
+		wanted[k] = true
+	}
 	events := []Event{}
 	nextCursor := since
 	if nextCursor == "" {
@@ -1534,8 +1549,16 @@ func (s *Store) ListEvents(ctx context.Context, since string, kinds []string, li
 		if err := rows.Scan(&e.ID, &e.TS, &e.Workspace, &e.Kind, &e.DocID, &e.Slug, &e.Actor, &e.Version, &e.TaskID, &e.XactID); err != nil {
 			return nil, since, err
 		}
-		events = append(events, e)
+		// Every row here is below the snapshot's xmin, so nothing can later
+		// commit behind it: skipping past a non-matching row loses nothing.
 		nextCursor = fmt.Sprintf("%s:%s:%s:%d", reqWS, reqHash, e.XactID, e.ID)
+		if len(wanted) > 0 && !wanted[e.Kind] {
+			continue
+		}
+		events = append(events, e)
+		if len(events) == limit {
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, since, err
