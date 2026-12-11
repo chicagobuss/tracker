@@ -1390,3 +1390,84 @@ func TestMCPWorkspaceOverride_ConcurrentCallsComplete(t *testing.T) {
 		t.Errorf("concurrent override call failed: %s", e)
 	}
 }
+
+// A kind-filtered reader must move its cursor past rows of other kinds, or
+// every poll rescans them (the 2026-12-09 CPU incident).
+func TestEvents_FilteredCursorSkipsNonMatching(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+
+	if _, err := s.q(ctx).Exec(ctx, `
+		insert into events (workspace, kind, slug, actor)
+		select current_setting('app.workspace'), 'noise', 'n' || g, 'tester' from generate_series(1, 2500) g`); err != nil {
+		t.Fatalf("insert noise: %v", err)
+	}
+	if _, err := s.q(ctx).Exec(ctx, `
+		insert into events (workspace, kind, slug, actor)
+		select current_setting('app.workspace'), 'wanted', 'w' || g, 'tester' from generate_series(1, 5) g`); err != nil {
+		t.Fatalf("insert wanted: %v", err)
+	}
+
+	kinds := []string{"wanted"}
+	cursor := ""
+	var got []string
+	for i := 0; i < 10 && len(got) < 5; i++ {
+		evs, next, err := s.ListEvents(ctx, cursor, kinds, 2)
+		if err != nil {
+			t.Fatalf("ListEvents %d: %v", i, err)
+		}
+		if len(evs) == 0 && next == cursor {
+			t.Fatalf("poll %d returned nothing and left the cursor at %q", i, cursor)
+		}
+		for _, e := range evs {
+			if e.Kind != "wanted" {
+				t.Fatalf("filtered read returned kind %q", e.Kind)
+			}
+			got = append(got, *e.Slug)
+		}
+		if len(evs) > 2 {
+			t.Fatalf("limit 2 returned %d events", len(evs))
+		}
+		cursor = next
+	}
+	if want := []string{"w1", "w2", "w3", "w4", "w5"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	// Rows of other kinds after the last match: an empty read must still move
+	// the cursor past them, so the next poll doesn't examine them again.
+	if _, err := s.q(ctx).Exec(ctx, `
+		insert into events (workspace, kind, slug, actor)
+		select current_setting('app.workspace'), 'noise', 'm' || g, 'tester' from generate_series(1, 300) g`); err != nil {
+		t.Fatalf("insert trailing noise: %v", err)
+	}
+	evs, next, err := s.ListEvents(ctx, cursor, kinds, 2)
+	if err != nil || len(evs) != 0 || next == cursor {
+		t.Fatalf("read over trailing noise: %d events, cursor %q -> %q, err %v", len(evs), cursor, next, err)
+	}
+	cursor = next
+
+	// Caught up: nothing new, and the cursor stays put.
+	evs, next, err = s.ListEvents(ctx, cursor, kinds, 2)
+	if err != nil || len(evs) != 0 || next != cursor {
+		t.Fatalf("caught-up read: %d events, cursor %q -> %q, err %v", len(evs), cursor, next, err)
+	}
+
+	// Unfiltered readers page through everything in order.
+	all := 0
+	cursor = ""
+	for {
+		evs, next, err := s.ListEvents(ctx, cursor, nil, 1000)
+		if err != nil {
+			t.Fatalf("unfiltered: %v", err)
+		}
+		if len(evs) == 0 {
+			break
+		}
+		all += len(evs)
+		cursor = next
+	}
+	if all != 2805 {
+		t.Fatalf("unfiltered read saw %d events, want 2805", all)
+	}
+}

@@ -1321,7 +1321,10 @@ func (s *Server) streamChanges(w http.ResponseWriter, r *http.Request) {
 		}
 
 		consecutiveFailures = 0
+		// A filtered read can move the cursor without returning events; keep
+		// that progress so the next poll doesn't rescan the skipped rows.
 		if len(events) == 0 {
+			since = nextCursor
 			return true
 		}
 		for _, ev := range events {
